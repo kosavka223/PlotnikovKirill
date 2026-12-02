@@ -1,6 +1,7 @@
 /* Homework 32: Unix domain socket, multiple clients, POSIX AIO.
  * The server reads asynchronously (aio_read), without select/poll.
- * Each received character is printed immediately in a common stream.
+ * Received bytes from all clients are printed immediately in one common stream.
+ * Client newline separators visually delimit 4/5-character chunks.
  *
  * Solaris: gcc -std=c99 -Wall -Wextra 32zad_server.c -o 32zad_server -lsocket -lnsl -lrt
  */
@@ -30,12 +31,14 @@
 #endif
 
 #define MAX_CLIENTS 32
-#define LINE_WIDTH 80
+#define MAX_LINE_BYTES 256
 
 typedef struct {
     int fd;
     int reading;
     unsigned char byte;
+    char line[MAX_LINE_BYTES + 1];
+    size_t line_used;
     struct aiocb request;
 } Client;
 
@@ -44,7 +47,6 @@ static char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 static volatile sig_atomic_t notified = 1;
 static volatile sig_atomic_t stopping = 0;
 static unsigned long ones = 0, twos = 0, chars_received = 0;
-static unsigned int column = 0;
 static struct timespec started_at;
 static struct timespec first_byte_at;
 static struct timespec last_byte_at;
@@ -84,8 +86,33 @@ static int handler(int signo, void (*fn)(int))
     return sigaction(signo, &sa, NULL);
 }
 
+/* Print complete client lines in one write, so output rows remain 1111 / 22222. */
+static void flush_client_line(Client *c)
+{
+    size_t done = 0;
+    if (c->line_used == 0)
+        return;
+    while (done < c->line_used) {
+        ssize_t n = write(STDOUT_FILENO, c->line + done,
+                          c->line_used - done);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0) {
+            perror("stdout");
+            break;
+        }
+        done += (size_t)n;
+    }
+    c->line_used = 0;
+}
+
 static void close_client(Client *c)
 {
+    if (c->line_used) {
+        if (c->line[c->line_used - 1] != '\n')
+            c->line[c->line_used++] = '\n';
+        flush_client_line(c);
+    }
     if (c->fd >= 0)
         close(c->fd);
     c->fd = -1;
@@ -143,36 +170,37 @@ static void accept_all(int listener)
         }
         clients[i].fd = fd;
         clients[i].reading = 0;
+        clients[i].line_used = 0;
         if (queue_read(&clients[i]) == -1)
             close_client(&clients[i]);
     }
 }
 
-static void output_byte(unsigned char ch)
+static void output_byte(Client *c, unsigned char ch)
 {
     struct timespec now;
-    if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
-        if (!has_bytes) {
-            first_byte_at = now;
-            has_bytes = 1;
+    ch = (unsigned char)toupper(ch);
+
+    if (ch != '\n') {
+        if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+            if (!has_bytes) {
+                first_byte_at = now;
+                has_bytes = 1;
+            }
+            last_byte_at = now;
         }
-        last_byte_at = now;
+        if (ch == '1') ++ones;
+        if (ch == '2') ++twos;
+        ++chars_received;
     }
 
-    ch = (unsigned char)toupper(ch);
-    if (ch == '1') ++ones;
-    if (ch == '2') ++twos;
-    ++chars_received;
-
-    /* Do not buffer the output: watch digits arrive live. */
-    if (write(STDOUT_FILENO, &ch, 1) < 0)
-        perror("stdout");
-
-    if (ch == '\n') {
-        column = 0;
-    } else if (++column >= LINE_WIDTH) {
-        (void)write(STDOUT_FILENO, "\n", 1);
-        column = 0;
+    /* Keep different clients' rows separate, even if AIO completions interleave. */
+    if (c->line_used < MAX_LINE_BYTES)
+        c->line[c->line_used++] = (char)ch;
+    if (ch == '\n' || c->line_used == MAX_LINE_BYTES) {
+        if (ch != '\n' && c->line_used <= MAX_LINE_BYTES)
+            c->line[c->line_used++] = '\n';
+        flush_client_line(c);
     }
 }
 
@@ -205,7 +233,7 @@ static void collect_completed(void)
             continue;
         }
 
-        output_byte(c->byte);
+        output_byte(c, c->byte);
         if (queue_read(c) == -1)
             close_client(c);
     }
@@ -299,7 +327,7 @@ int main(void)
         return 1;
     }
 
-    puts("[SERVER] AIO: incoming characters (live):");
+    puts("[SERVER] AIO: incoming chunks (live):");
     fflush(stdout);
 
     /* No poll() / select(): wake only when SIGIO / SIGUSR1 arrives. */
@@ -321,8 +349,6 @@ int main(void)
         }
     }
     close(listener);
-    if (column)
-        putchar('\n');
     printf("[SERVER] Total: 1=%lu, 2=%lu, all=%lu\n", ones, twos, chars_received);
     if (clock_gettime(CLOCK_MONOTONIC, &finished_at) == 0) {
         printf("[SERVER] Run time: %.2f seconds\n",
