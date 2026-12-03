@@ -2,6 +2,8 @@
  * The server reads asynchronously (aio_read), without select/poll.
  * Received bytes from all clients are printed immediately in one common stream.
  * Client newline separators visually delimit 4/5-character chunks.
+ * Stops automatically after the specified number of clients disconnect.
+ * On exit: only total execution time and average receiving speed are shown.
  *
  * Solaris: gcc -std=c99 -Wall -Wextra 32zad_server.c -o 32zad_server -lsocket -lnsl -lrt
  */
@@ -47,10 +49,18 @@ static char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 static volatile sig_atomic_t notified = 1;
 static volatile sig_atomic_t stopping = 0;
 static unsigned long ones = 0, twos = 0, chars_received = 0;
+static unsigned long lines_printed = 0;
+static unsigned int connected_clients = 0, finished_clients = 0;
+static unsigned int expected_clients = 2;
 static struct timespec started_at;
 static struct timespec first_byte_at;
 static struct timespec last_byte_at;
 static int has_bytes = 0;
+/* Wall-clock span of output and cumulative time actually spent in write(). */
+static struct timespec first_output_at;
+static struct timespec last_output_at;
+static int has_output = 0;
+static double write_seconds = 0.0;
 
 static double elapsed_seconds(const struct timespec *from,
                               const struct timespec *to)
@@ -90,8 +100,12 @@ static int handler(int signo, void (*fn)(int))
 static void flush_client_line(Client *c)
 {
     size_t done = 0;
+    struct timespec before, after;
+    int timed = 0;
     if (c->line_used == 0)
         return;
+
+    timed = clock_gettime(CLOCK_MONOTONIC, &before) == 0;
     while (done < c->line_used) {
         ssize_t n = write(STDOUT_FILENO, c->line + done,
                           c->line_used - done);
@@ -103,6 +117,17 @@ static void flush_client_line(Client *c)
         }
         done += (size_t)n;
     }
+    if (timed && clock_gettime(CLOCK_MONOTONIC, &after) == 0) {
+        write_seconds += elapsed_seconds(&before, &after);
+        if (done == c->line_used) {
+            if (!has_output) {
+                first_output_at = before;
+                has_output = 1;
+            }
+            last_output_at = after;
+            ++lines_printed;
+        }
+    }
     c->line_used = 0;
 }
 
@@ -113,8 +138,10 @@ static void close_client(Client *c)
             c->line[c->line_used++] = '\n';
         flush_client_line(c);
     }
-    if (c->fd >= 0)
+    if (c->fd >= 0) {
         close(c->fd);
+        ++finished_clients;
+    }
     c->fd = -1;
     c->reading = 0;
 }
@@ -151,6 +178,11 @@ static void accept_all(int listener)
             return;
         }
 
+        if (connected_clients >= expected_clients) {
+            close(fd);
+            continue;
+        }
+
         for (i = 0; i < MAX_CLIENTS && clients[i].fd != -1; ++i)
             ;
         if (i == MAX_CLIENTS) {
@@ -169,6 +201,7 @@ static void accept_all(int listener)
             }
         }
         clients[i].fd = fd;
+        ++connected_clients;
         clients[i].reading = 0;
         clients[i].line_used = 0;
         if (queue_read(&clients[i]) == -1)
@@ -239,12 +272,28 @@ static void collect_completed(void)
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     struct sockaddr_un addr;
     sigset_t blocked, original, waitmask;
     int listener, flags, i;
     struct timespec finished_at;
+
+    if (argc > 2) {
+        fprintf(stderr, "Usage: %s [number-of-clients: 1..32]\n", argv[0]);
+        return 1;
+    }
+    if (argc == 2) {
+        char *end;
+        long n;
+        errno = 0;
+        n = strtol(argv[1], &end, 10);
+        if (errno || *end || n < 1 || n > MAX_CLIENTS) {
+            fprintf(stderr, "Clients count must be 1..32\n");
+            return 1;
+        }
+        expected_clients = (unsigned int)n;
+    }
 
     if (clock_gettime(CLOCK_MONOTONIC, &started_at) != 0) {
         perror("clock_gettime");
@@ -327,17 +376,18 @@ int main(void)
         return 1;
     }
 
-    puts("[SERVER] AIO: incoming chunks (live):");
+    printf("[SERVER] AIO: waiting for %u clients. Chunks (live):\n",
+           expected_clients);
     fflush(stdout);
 
     /* No poll() / select(): wake only when SIGIO / SIGUSR1 arrives. */
-    while (!stopping) {
+    while (!stopping && finished_clients < expected_clients) {
         if (notified) {
             notified = 0;
             accept_all(listener);
             collect_completed();
         }
-        if (!notified && !stopping)
+        if (!notified && !stopping && finished_clients < expected_clients)
             sigsuspend(&waitmask);
     }
 
@@ -349,13 +399,12 @@ int main(void)
         }
     }
     close(listener);
-    printf("[SERVER] Total: 1=%lu, 2=%lu, all=%lu\n", ones, twos, chars_received);
     if (clock_gettime(CLOCK_MONOTONIC, &finished_at) == 0) {
-        printf("[SERVER] Run time: %.2f seconds\n",
-               elapsed_seconds(&started_at, &finished_at));
-        if (has_bytes)
-            printf("[SERVER] Receiving time: %.2f seconds\n",
-                   elapsed_seconds(&first_byte_at, &last_byte_at));
+        double run_sec = elapsed_seconds(&started_at, &finished_at);
+        /* Average speed = characters received / full execution time. */
+        printf("\n[SERVER] Total execution time: %.3f sec\n", run_sec);
+        printf("[SERVER] Average speed: %.2f characters/sec\n",
+               run_sec > 0.0 ? chars_received / run_sec : 0.0);
     }
     fflush(stdout);
     sigprocmask(SIG_SETMASK, &original, NULL);
