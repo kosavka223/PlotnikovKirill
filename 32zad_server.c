@@ -3,7 +3,7 @@
  * Received bytes from all clients are printed immediately in one common stream.
  * Client newline separators visually delimit 4/5-character chunks.
  * Runs until Ctrl+C (SIGINT) or SIGTERM, accepting many clients.
- * On exit: reception time for ones and twos, and average speed.
+ * On Ctrl+C: time and speed for ones, then time and speed for twos.
  *
  * Solaris: gcc -std=c99 -Wall -Wextra 32zad_server.c -o 32zad_server -lsocket -lnsl -lrt
  */
@@ -386,18 +386,19 @@ int main(void)
     }
     close(listener);
     {
-        /* Per-stream time: between the first and last received symbol. */
-        printf("\n[SERVER] Time for 1: %.3f sec\n",
-               has_one ? elapsed_seconds(&first_one_at, &last_one_at) : 0.0);
-        printf("[SERVER] Time for 2: %.3f sec\n",
-               has_two ? elapsed_seconds(&first_two_at, &last_two_at) : 0.0);
-        /* Count the active reception time, not time waiting before Ctrl+C. */
-        {
-            double receiving_sec = has_bytes
-                ? elapsed_seconds(&first_byte_at, &last_byte_at) : 0.0;
-            printf("[SERVER] Average speed: %.2f characters/sec\n",
-                   receiving_sec > 0.0 ? chars_received / receiving_sec : 0.0);
-        }
+        /* Time is measured between first and last received character.
+         * Pausing before pressing Ctrl+C does not alter these metrics. */
+        double time_1 = has_one
+            ? elapsed_seconds(&first_one_at, &last_one_at) : 0.0;
+        double time_2 = has_two
+            ? elapsed_seconds(&first_two_at, &last_two_at) : 0.0;
+
+        printf("\n[SERVER] Time for 1: %.3f sec\n", time_1);
+        printf("[SERVER] Speed for 1: %.2f characters/sec\n",
+               time_1 > 0.0 ? ones / time_1 : 0.0);
+        printf("[SERVER] Time for 2: %.3f sec\n", time_2);
+        printf("[SERVER] Speed for 2: %.2f characters/sec\n",
+               time_2 > 0.0 ? twos / time_2 : 0.0);
     }
     fflush(stdout);
     sigprocmask(SIG_SETMASK, &original, NULL);
